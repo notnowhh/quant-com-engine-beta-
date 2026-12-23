@@ -1,7 +1,9 @@
 import asyncio
 import logging
+import time
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 import uvicorn
 import os
@@ -29,13 +31,211 @@ ALPACA_HEADERS    = {
 
 app = FastAPI(title="OmniQuant V2.0 Engine - Institutional Edition")
 
+ALLOWED_ORIGINS = [
+    "https://quantcom.qzz.io",
+    "https://nice-sand-06aa39c00.7.azurestaticapps.net",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["https://quantcom.qzz.io", "https://nice-sand-06aa39c00.7.azurestaticapps.net"],
-    allow_credentials=True,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.error("Unhandled server error on %s: %s", request.url.path, exc, exc_info=True)
+    origin = request.headers.get("origin", "")
+    headers = {}
+    if origin in ALLOWED_ORIGINS:
+        headers["Access-Control-Allow-Origin"] = origin
+        headers["Vary"] = "Origin"
+    return JSONResponse(
+        status_code=500,
+        content={"status": "error", "error": str(exc)},
+        headers=headers,
+    )
+
+
+@app.get("/health")
+async def health_check():
+    return {
+        "status": "ok",
+        "ts": int(datetime.datetime.now(datetime.timezone.utc).timestamp()),
+    }
+
+
+_COMEX_CACHE: dict[str, object] = {"ts": 0.0, "data": None}
+_COMEX_TTL_SEC = 900.0  # 15 minutes
+
+
+async def _fetch_alpaca_intraday_bars(
+    client: httpx.AsyncClient, symbol: str, timeframe: str = "15Min", limit: int = 40
+) -> list[dict]:
+    """Intraday OHLCV bars for US ETF from Alpaca free IEX feed."""
+    if not ALPACA_API_KEY or not ALPACA_SECRET_KEY:
+        return []
+    url = f"{ALPACA_DATA_URL}/stocks/{symbol}/bars"
+    params = {"timeframe": timeframe, "limit": limit, "sort": "asc", "feed": "iex"}
+    try:
+        r = await client.get(url, params=params, headers=ALPACA_HEADERS, timeout=8.0)
+        if r.status_code != 200:
+            logger.warning("Alpaca intraday bars HTTP %d for %s", r.status_code, symbol)
+            return []
+        return [
+            {
+                "o": float(b["o"]),
+                "h": float(b["h"]),
+                "l": float(b["l"]),
+                "c": float(b["c"]),
+                "v": float(b.get("v", 0)),
+            }
+            for b in r.json().get("bars", [])
+        ]
+    except Exception as exc:
+        logger.warning("Alpaca intraday bars failed (%s): %s", symbol, exc)
+        return []
+
+
+def _summarize_etf_bars(bars: list[dict]) -> dict:
+    if not bars:
+        return {"volume": 0.0, "usd_volume": 0.0, "vwap": None, "avg_volume": 0.0, "change_pct": 0.0}
+    total_v = sum(b["v"] for b in bars)
+    total_pv = sum(((b["h"] + b["l"] + b["c"]) / 3.0) * b["v"] for b in bars)
+    total_usd = sum(b["c"] * b["v"] for b in bars)
+    vwap = (total_pv / total_v) if total_v > 0 else None
+    avg_v = total_v / len(bars)
+    first_open = bars[0]["o"] or bars[0]["c"]
+    last_close = bars[-1]["c"]
+    change_pct = ((last_close - first_open) / first_open * 100.0) if first_open > 0 else 0.0
+    return {
+        "volume": total_v,
+        "usd_volume": total_usd,
+        "vwap": round(vwap, 2) if vwap is not None else None,
+        "avg_volume": avg_v,
+        "change_pct": round(change_pct, 3),
+    }
+
+
+async def _fetch_comex_context() -> dict | None:
+    now = time.monotonic()
+    cached = _COMEX_CACHE.get("data")
+    cached_ts = float(_COMEX_CACHE.get("ts") or 0.0)
+    if cached is not None and (now - cached_ts) < _COMEX_TTL_SEC:
+        return cached  # type: ignore[return-value]
+
+    try:
+        hist_h1 = await asyncio.to_thread(
+            lambda: yf.Ticker("GC=F").history(period="5d", interval="1h")
+        )
+        hist_d1 = await asyncio.to_thread(
+            lambda: yf.Ticker("GC=F").history(period="1mo", interval="1d")
+        )
+        if hist_h1.empty and hist_d1.empty:
+            return None
+
+        h1_bias = "NEUTRAL"
+        h1_vol_ratio = None
+        if not hist_h1.empty and len(hist_h1) >= 2:
+            last_h1 = hist_h1.iloc[-1]
+            avg_h1_vol = float(hist_h1["Volume"].mean()) if "Volume" in hist_h1 else 0.0
+            last_h1_vol = float(last_h1.get("Volume", 0.0))
+            if avg_h1_vol > 0:
+                h1_vol_ratio = round(last_h1_vol / avg_h1_vol, 2)
+            h1_bias = "BULLISH" if float(last_h1["Close"]) >= float(last_h1["Open"]) else "BEARISH"
+
+        d1_bias = "NEUTRAL"
+        if not hist_d1.empty:
+            last_d1 = hist_d1.iloc[-1]
+            d1_bias = "BULLISH" if float(last_d1["Close"]) >= float(last_d1["Open"]) else "BEARISH"
+
+        payload = {
+            "symbol": "GC=F",
+            "h1_bias": h1_bias,
+            "d1_bias": d1_bias,
+            "h1_rel_volume": h1_vol_ratio,
+            "delayed": True,
+        }
+        _COMEX_CACHE["ts"] = now
+        _COMEX_CACHE["data"] = payload
+        return payload
+    except Exception as exc:
+        logger.warning("COMEX GC=F context fetch failed: %s", exc)
+        return None
+
+
+@app.get("/api/alpaca-gld")
+async def alpaca_gld_confirmation():
+    """
+    NY-session Alpaca GLD + IAU combined institutional volume/VWAP confirmation,
+    enriched with cached delayed COMEX GC=F H1/D1 macro context.
+    """
+    comex_ctx = await _fetch_comex_context()
+    gld_bars: list[dict] = []
+    iau_bars: list[dict] = []
+
+    if ALPACA_API_KEY and ALPACA_SECRET_KEY:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            gld_bars, iau_bars = await asyncio.gather(
+                _fetch_alpaca_intraday_bars(client, "GLD", "15Min", 40),
+                _fetch_alpaca_intraday_bars(client, "IAU", "15Min", 40),
+            )
+            if not gld_bars:
+                gld_bars = await _fetch_alpaca_intraday_bars(client, "GLD", "1Day", 10)
+            if not iau_bars:
+                iau_bars = await _fetch_alpaca_intraday_bars(client, "IAU", "1Day", 10)
+
+    gld = _summarize_etf_bars(gld_bars)
+    iau = _summarize_etf_bars(iau_bars)
+    combined_usd_vol = round(gld["usd_volume"] + iau["usd_volume"], 2)
+
+    if gld_bars or iau_bars:
+        last_close = gld_bars[-1]["c"] if gld_bars else iau_bars[-1]["c"]
+        ref_vwap = gld["vwap"] or iau["vwap"]
+        if ref_vwap is not None:
+            bias = "BULLISH" if last_close > ref_vwap else ("BEARISH" if last_close < ref_vwap else "NEUTRAL")
+        else:
+            bias = "BULLISH" if gld["change_pct"] > 0 else ("BEARISH" if gld["change_pct"] < 0 else "NEUTRAL")
+
+        rel_volume = None
+        if gld_bars and gld["avg_volume"] > 0:
+            rel_volume = round(gld_bars[-1]["v"] / gld["avg_volume"], 2)
+
+        return {
+            "status": "success",
+            "symbol": "GLD",
+            "combined_symbols": ["GLD", "IAU"],
+            "volume": combined_usd_vol,
+            "gld_volume": round(gld["usd_volume"], 2),
+            "iau_volume": round(iau["usd_volume"], 2),
+            "vwap": gld["vwap"],
+            "iau_vwap": iau["vwap"],
+            "rel_volume": rel_volume,
+            "bias": bias,
+            "source": "Alpaca IEX (GLD + IAU)",
+            "comex_context": comex_ctx,
+            "ts": int(datetime.datetime.now(datetime.timezone.utc).timestamp()),
+        }
+
+    # Graceful fallback when Alpaca keys are unconfigured or off-hours
+    fallback_bias = comex_ctx["h1_bias"] if comex_ctx else "NEUTRAL"
+    return {
+        "status": "fallback",
+        "symbol": "GLD",
+        "combined_symbols": ["GLD", "IAU"],
+        "volume": None,
+        "vwap": None,
+        "rel_volume": comex_ctx["h1_rel_volume"] if comex_ctx else None,
+        "bias": fallback_bias,
+        "source": "COMEX GC=F (delayed)" if comex_ctx else "Alpaca keys unconfigured",
+        "comex_context": comex_ctx,
+        "ts": int(datetime.datetime.now(datetime.timezone.utc).timestamp()),
+    }
 
 
 class ScanRequest(BaseModel):
